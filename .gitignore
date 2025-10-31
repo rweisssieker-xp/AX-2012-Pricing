@@ -1,0 +1,45 @@
+# --- Global ---
+.DS_Store
+Thumbs.db
+*.log
+logs/
+
+# --- .NET / C# ---
+**/bin/
+**/obj/
+.vs/
+TestResults/
+*.user
+*.suo
+*.userprefs
+*.csproj.user
+*.ide
+
+# Rider / ReSharper
+.idea/
+_ReSharper*/
+*.sln.iml
+
+# --- Node / Frontend ---
+OrderManagement/Frontend/node_modules/
+OrderManagement/Frontend/dist/
+OrderManagement/Frontend/.vite/
+OrderManagement/Frontend/npm-debug.log*
+OrderManagement/Frontend/yarn-error.log*
+OrderManagement/Frontend/pnpm-debug.log*
+
+# Env files (do not commit secrets)
+.env
+.env.*
+OrderManagement/Frontend/.env
+OrderManagement/Frontend/.env.*
+
+# Coverage / reports
+coverage/
+.nyc_output/
+coverage.lcov
+
+# OS trash
+$RECYCLE.BIN/
+
+

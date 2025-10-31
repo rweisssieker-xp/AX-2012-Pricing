@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(mkdir:*)",
+      "Bash(dir:*)",
+      "Bash(dotnet --version:*)",
+      "Bash(dotnet new:*)",
+      "Bash(dotnet add:*)",
+      "Bash(dotnet add package:*)",
+      "Bash(dotnet build:*)",
+      "Bash(findstr:*)",
+      "Bash(Select-String \"error|Build succeeded|Build FAILED\")"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}
