@@ -18,4 +18,20 @@ export async function calculateLinePrice(payload: PriceCalcRequest) {
   }
 }
 
+export interface SimulationInput {
+  customerId: string
+  itemId: string
+  quantity: number
+  unitId: string
+}
+
+export async function simulatePricing(a: SimulationInput, b: SimulationInput, currencyCode = 'EUR') {
+  const res = await api.post(`/api/pricing/simulate`, {
+    a,
+    b,
+    currencyCode
+  })
+  return res.data as { a: any; b: any }
+}
+
 

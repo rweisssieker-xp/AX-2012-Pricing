@@ -40,4 +40,23 @@ export async function createOrder(payload: CreateSalesOrderRequest) {
   return res.data
 }
 
+export function getOrderPdfUrl(id: number): string {
+  const baseURL = import.meta.env.VITE_API_BASE_URL || 'https://localhost:7001'
+  return `${baseURL}/api/salesorders/${id}/confirmation.pdf`
+}
+
+export async function downloadOrderPdf(id: number): Promise<void> {
+  const url = getOrderPdfUrl(id)
+  const res = await api.get(url, { responseType: 'blob' })
+  const blob = new Blob([res.data], { type: 'application/pdf' })
+  const downloadUrl = window.URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = downloadUrl
+  link.download = `order-${id}-confirmation.pdf`
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  window.URL.revokeObjectURL(downloadUrl)
+}
+
 

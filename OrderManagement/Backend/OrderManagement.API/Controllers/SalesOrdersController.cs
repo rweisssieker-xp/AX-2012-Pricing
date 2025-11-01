@@ -138,7 +138,7 @@ public class SalesOrdersController : ControllerBase
             RequestedDeliveryDate = request.RequestedDeliveryDate,
             CurrencyCode = customer.CurrencyCode,
             Notes = request.Notes,
-            CreatedBy = "System", // TODO: Get from JWT token
+            CreatedBy = "System", // No authentication required
             Status = SalesOrderStatus.Draft
         };
 
@@ -258,7 +258,7 @@ public class SalesOrdersController : ControllerBase
             return BadRequest("Order cannot be confirmed in current status");
 
         order.Status = SalesOrderStatus.Confirmed;
-        order.ModifiedBy = "System"; // TODO: Get from JWT
+        order.ModifiedBy = "System"; // No authentication required
         order.ModifiedDate = DateTime.Now;
 
         await _context.SaveChangesAsync();
@@ -277,7 +277,7 @@ public class SalesOrdersController : ControllerBase
             return BadRequest("Cannot cancel delivered or invoiced orders");
 
         order.Status = SalesOrderStatus.Cancelled;
-        order.ModifiedBy = "System"; // TODO: Get from JWT
+        order.ModifiedBy = "System"; // No authentication required
         order.ModifiedDate = DateTime.Now;
 
         await _context.SaveChangesAsync();

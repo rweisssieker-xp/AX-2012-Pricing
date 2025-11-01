@@ -1,6 +1,8 @@
 using OrderManagement.API.Models;
 using OrderManagement.API.Data;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using OrderManagement.API.Cache;
 
 namespace OrderManagement.API.Services;
 
@@ -11,10 +13,14 @@ namespace OrderManagement.API.Services;
 public class PricingEngine
 {
     private readonly OrderManagementDbContext _context;
+    private readonly IConfiguration _config;
+    private readonly ICache _cache;
 
-    public PricingEngine(OrderManagementDbContext context)
+    public PricingEngine(OrderManagementDbContext context, IConfiguration config, ICache cache)
     {
         _context = context;
+        _config = config;
+        _cache = cache;
     }
 
     /// <summary>
@@ -29,6 +35,7 @@ public class PricingEngine
         string currencyCode,
         DateTime orderDate)
     {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var result = new PriceCalculationResult();
         var steps = new List<string>();
 
@@ -48,9 +55,22 @@ public class PricingEngine
         steps.Add($"Item: {item.ItemName} (Group: {item.ItemGroupId})");
         steps.Add($"Quantity: {quantity} {unitId}, Date: {orderDate:yyyy-MM-dd}");
 
-        // Get base price from item master
-        result.BasePrice = item.SalesPrice;
-        steps.Add($"Base Price from Item Master: {result.BasePrice:N2} {currencyCode}");
+        // Normalize units for search and quantity
+        var itemUnit = item.SalesUnitId ?? unitId;
+        var normalizedQty = NormalizeQuantity(quantity, unitId, itemUnit, steps);
+
+        // Price from customer pricelist (if any), else item master
+        var priceList = new PriceListService(_config).GetPrice(customer.CustomerId, customer.CustomerGroupId, item.ItemId, itemUnit, currencyCode, orderDate);
+        if (priceList != null)
+        {
+            result.BasePrice = priceList.Price;
+            steps.Add($"Base Price from PriceList '{priceList.ListName}' v{priceList.Version}: {result.BasePrice:N4} {currencyCode}");
+        }
+        else
+        {
+            result.BasePrice = ConvertCurrency(item.SalesPrice, "EUR", currencyCode, steps);
+            steps.Add($"Base Price from Item Master: {result.BasePrice:N4} {currencyCode}");
+        }
 
         // 1. PRICE CALCULATION (RelationType = 0)
         // Search hierarchy for best price
@@ -59,8 +79,8 @@ public class PricingEngine
             customer.CustomerGroupId,
             item.ItemId,
             item.ItemGroupId,
-            quantity,
-            unitId,
+            normalizedQty,
+            itemUnit,
             currencyCode,
             orderDate);
 
@@ -68,7 +88,7 @@ public class PricingEngine
         {
             result.BasePrice = price.Value;
             result.AppliedPriceAgreementId = $"TA-{price.AgreementId}";
-            steps.Add($"Applied Trade Agreement Price: {price.Value:N2} {currencyCode} " +
+            steps.Add($"Applied Trade Agreement Price: {price.Value:N4} {currencyCode} " +
                      $"[{price.AccountScope}/{price.ItemScope}, Qty >= {price.FromQty}]");
         }
 
@@ -80,18 +100,27 @@ public class PricingEngine
             customer.CustomerGroupId,
             item.ItemId,
             item.ItemGroupId,
-            quantity,
-            unitId,
+            normalizedQty,
+            itemUnit,
             currencyCode,
             orderDate);
 
         if (lineDiscount != null)
         {
+            var combine = (_config["PricingRules:LineDiscountCombination"] ?? "multiplicative").ToLowerInvariant();
+            var maxPercent = _config.GetValue<decimal?>("PricingRules:MaxLineDiscountPercent") ?? 100m;
+            var appliedPercent = 0m;
+
             if (lineDiscount.DiscountPercent > 0)
             {
                 result.LineDiscountPercent = lineDiscount.DiscountPercent;
-                result.LineDiscountAmount = result.FinalPrice * quantity * (lineDiscount.DiscountPercent / 100);
-                result.FinalPrice = result.FinalPrice * (1 - lineDiscount.DiscountPercent / 100);
+                appliedPercent = Math.Min(lineDiscount.DiscountPercent, maxPercent);
+                if (combine == "multiplicative")
+                {
+                    var before = result.FinalPrice;
+                    result.FinalPrice = RoundPrice(result.FinalPrice * (1 - appliedPercent / 100));
+                    result.LineDiscountAmount = RoundAmount((before - result.FinalPrice) * normalizedQty);
+                }
 
                 steps.Add($"Applied Line Discount: {lineDiscount.DiscountPercent:N2}% " +
                          $"[{lineDiscount.AccountScope}/{lineDiscount.ItemScope}]");
@@ -99,8 +128,20 @@ public class PricingEngine
 
             if (lineDiscount.DiscountAmount > 0)
             {
-                result.LineDiscountAmount += lineDiscount.DiscountAmount;
-                result.FinalPrice -= (lineDiscount.DiscountAmount / quantity);
+                result.LineDiscountAmount += RoundAmount(lineDiscount.DiscountAmount);
+                var perUnit = normalizedQty > 0 ? (lineDiscount.DiscountAmount / normalizedQty) : lineDiscount.DiscountAmount;
+                if (combine == "additive" && appliedPercent > 0)
+                {
+                    // Apply percent on original, then subtract fixed amount on top
+                    var before = result.FinalPrice;
+                    var afterPercent = RoundPrice(before * (1 - appliedPercent / 100));
+                    result.LineDiscountAmount = RoundAmount(result.LineDiscountAmount + (before - afterPercent) * normalizedQty);
+                    result.FinalPrice = RoundPrice(afterPercent - perUnit);
+                }
+                else
+                {
+                    result.FinalPrice = RoundPrice(result.FinalPrice - perUnit);
+                }
 
                 steps.Add($"Applied Line Discount Amount: {lineDiscount.DiscountAmount:N2} {currencyCode}");
             }
@@ -108,7 +149,55 @@ public class PricingEngine
             result.AppliedLineDiscAgreementId = $"TA-{lineDiscount.AgreementId}";
         }
 
+        // 3. CAMPAIGN DISCOUNT (seasonal/campaigns)
+        var campaignService = new CampaignService(_config);
+        var campaign = campaignService.GetApplicableCampaign(customer.CustomerId, customer.CustomerGroupId, item.ItemId, item.ItemGroupId, currencyCode, orderDate);
+        if (campaign != null && campaign.Percent > 0)
+        {
+            var before = result.FinalPrice;
+            result.FinalPrice = RoundPrice(result.FinalPrice * (1 - campaign.Percent / 100m));
+            result.LineDiscountAmount += RoundAmount((before - result.FinalPrice) * normalizedQty);
+            result.CalculationSteps.Add($"Applied Campaign '{campaign.Name}': {campaign.Percent:N2}%");
+        }
+
+        // 4. Cost-based guardrails
+        var enforce = _config.GetValue<bool>("CostPricing:Enforce");
+        if (enforce)
+        {
+            var markup = _config.GetValue<decimal?>("CostPricing:DefaultMarkupPercent") ?? 0m;
+            var minMargin = _config.GetValue<decimal?>("CostPricing:MinMarginPercent") ?? 0m;
+            var cost = item.CostPrice;
+            var minByMarkup = cost * (1 + markup / 100m);
+            var minByMargin = minMargin >= 100m ? minByMarkup : (minMargin <= 0 ? 0m : cost / (1 - (minMargin / 100m)));
+            var minAllowed = Math.Max(minByMarkup, minByMargin);
+            if (result.FinalPrice < minAllowed)
+            {
+                steps.Add($"Raised to cost guardrail: {minAllowed:N4} (cost {cost:N4}, markup {markup:N2}%, min margin {minMargin:N2}%)");
+                result.FinalPrice = minAllowed;
+            }
+        }
+
+        // 5. Market-specific rounding
+        result.FinalPrice = ApplyMarketRounding(result.FinalPrice, currencyCode, steps);
+        result.BasePrice = RoundPrice(result.BasePrice);
+        result.LineDiscountAmount = RoundAmount(result.LineDiscountAmount);
         result.CalculationSteps = steps;
+
+        // 6. Persist trace (fire-and-forget best effort)
+        try
+        {
+            var trace = new PricingTraceService().BuildTrace(result);
+            // fallback context: item/customer; in real call, pass order/line id
+            await new TraceAuditService(_context).SaveLineTraceAsync($"{customerId}:{itemId}:{orderDate:yyyyMMdd}", trace);
+        }
+        catch { /* ignore */ }
+
+        sw.Stop();
+        var maxMs = _config.GetValue<int?>("SLA:PricingMaxMs") ?? 0;
+        if (maxMs > 0 && sw.ElapsedMilliseconds > maxMs)
+        {
+            Serilog.Log.Warning("Pricing SLA exceeded: {Elapsed}ms > {Max}ms for Customer={Customer} Item={Item}", sw.ElapsedMilliseconds, maxMs, customerId, itemId);
+        }
         return result;
     }
 
@@ -149,11 +238,22 @@ public class PricingEngine
             .ThenByDescending(ta => ta.FromQty)       // Higher quantity first
             .FirstOrDefaultAsync();
 
-        if (multiLineDiscount?.DiscountPercent1 != null && multiLineDiscount.DiscountPercent1 > 0)
+        if (multiLineDiscount != null)
         {
-            result.MultiLineDiscountPercent = multiLineDiscount.DiscountPercent1.Value;
-            result.MultiLineDiscountAmount = subtotal * (result.MultiLineDiscountPercent / 100);
-            result.AppliedDiscounts.Add($"Multi-Line Discount: {result.MultiLineDiscountPercent:N2}% (Lines >= {multiLineDiscount.FromQty})");
+            if (multiLineDiscount.DiscountPercent1 is > 0)
+            {
+                result.MultiLineDiscountPercent = multiLineDiscount.DiscountPercent1.Value;
+                result.MultiLineDiscountAmount += RoundAmount(subtotal * (result.MultiLineDiscountPercent / 100));
+            }
+            if (multiLineDiscount.DiscountPercent2 is > 0)
+            {
+                result.MultiLineDiscountAmount += RoundAmount((subtotal - result.MultiLineDiscountAmount) * (multiLineDiscount.DiscountPercent2.Value / 100));
+            }
+            if (multiLineDiscount.Amount is > 0)
+            {
+                result.MultiLineDiscountAmount += RoundAmount(multiLineDiscount.Amount.Value);
+            }
+            result.AppliedDiscounts.Add($"Multi-Line Discount applied (Lines >= {multiLineDiscount.FromQty})");
         }
 
         // 2. END DISCOUNT (RelationType = 3)
@@ -174,11 +274,22 @@ public class PricingEngine
             .ThenByDescending(ta => ta.FromQty)
             .FirstOrDefaultAsync();
 
-        if (endDiscount?.DiscountPercent1 != null && endDiscount.DiscountPercent1 > 0)
+        if (endDiscount != null)
         {
-            result.EndDiscountPercent = endDiscount.DiscountPercent1.Value;
-            result.EndDiscountAmount = orderTotal * (result.EndDiscountPercent / 100);
-            result.AppliedDiscounts.Add($"End Discount: {result.EndDiscountPercent:N2}% (Order Total >= {endDiscount.FromQty:N2})");
+            if (endDiscount.DiscountPercent1 is > 0)
+            {
+                result.EndDiscountPercent = endDiscount.DiscountPercent1.Value;
+                result.EndDiscountAmount += RoundAmount(orderTotal * (result.EndDiscountPercent / 100));
+            }
+            if (endDiscount.DiscountPercent2 is > 0)
+            {
+                result.EndDiscountAmount += RoundAmount((orderTotal - result.EndDiscountAmount) * (endDiscount.DiscountPercent2.Value / 100));
+            }
+            if (endDiscount.Amount is > 0)
+            {
+                result.EndDiscountAmount += RoundAmount(endDiscount.Amount.Value);
+            }
+            result.AppliedDiscounts.Add($"End Discount applied (Order Total >= {endDiscount.FromQty:N2})");
         }
 
         return result;
@@ -215,6 +326,30 @@ public class PricingEngine
 
         foreach (var combo in searchCombinations.Where(c => c.AccRel != null || c.AccCode == AccountCode.All))
         {
+            var cacheKey = $"price:{combo.AccCode}:{combo.AccRel}:{combo.ItmCode}:{combo.ItmRel}:{unitId}:{currencyCode}:{orderDate:yyyyMMdd}:{quantity}";
+            var cached = _cache.Get<TradeAgreement>(cacheKey);
+            if (cached != null)
+            {
+                var valueCached = cached.Amount!.Value;
+                if (!string.IsNullOrEmpty(cached.UnitId) && cached.UnitId != unitId)
+                {
+                    var factorC = GetUnitFactor(cached.UnitId!, unitId);
+                    valueCached = factorC == 0 ? valueCached : valueCached / factorC;
+                }
+                if (!string.Equals(cached.CurrencyCode, currencyCode, StringComparison.OrdinalIgnoreCase))
+                {
+                    valueCached = ConvertCurrency(valueCached, cached.CurrencyCode, currencyCode, null);
+                }
+                return new PriceAgreementResult
+                {
+                    AgreementId = cached.TradeAgreementId,
+                    Value = RoundPrice(valueCached),
+                    FromQty = cached.FromQty,
+                    AccountScope = combo.AccCode.ToString(),
+                    ItemScope = combo.ItmCode.ToString()
+                };
+            }
+
             var query = _context.TradeAgreements
                 .Where(ta => ta.RelationType == RelationType.PriceSales)
                 .Where(ta => ta.AccountCode == combo.AccCode)
@@ -242,10 +377,21 @@ public class PricingEngine
 
             if (agreement != null)
             {
+                _cache.Set(cacheKey, agreement, TimeSpan.FromMinutes(5));
+                var value = agreement.Amount!.Value;
+                if (!string.IsNullOrEmpty(agreement.UnitId) && agreement.UnitId != unitId)
+                {
+                    var factor = GetUnitFactor(agreement.UnitId!, unitId);
+                    value = factor == 0 ? value : value / factor;
+                }
+                if (!string.Equals(agreement.CurrencyCode, currencyCode, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = ConvertCurrency(value, agreement.CurrencyCode, currencyCode, null);
+                }
                 return new PriceAgreementResult
                 {
                     AgreementId = agreement.TradeAgreementId,
-                    Value = agreement.Amount!.Value,
+                    Value = RoundPrice(value),
                     FromQty = agreement.FromQty,
                     AccountScope = combo.AccCode.ToString(),
                     ItemScope = combo.ItmCode.ToString()
@@ -307,13 +453,27 @@ public class PricingEngine
                 .FirstOrDefaultAsync();
 
             if (agreement != null &&
-                (agreement.DiscountPercent1 > 0 || agreement.Amount > 0))
+                ((agreement.DiscountPercent1 ?? 0) > 0 || (agreement.DiscountPercent2 ?? 0) > 0 || (agreement.Amount ?? 0) > 0))
             {
+                var totalPercent = (agreement.DiscountPercent1 ?? 0) + (agreement.DiscountPercent2 ?? 0);
+                var amount = agreement.Amount ?? 0m;
+                if (agreement.SearchAgain)
+                {
+                    var next = await query.Where(ta => ta.TradeAgreementId != agreement.TradeAgreementId)
+                        .OrderByDescending(ta => ta.FromQty)
+                        .FirstOrDefaultAsync();
+                    if (next != null)
+                    {
+                        totalPercent += (next.DiscountPercent1 ?? 0) + (next.DiscountPercent2 ?? 0);
+                        amount += next.Amount ?? 0;
+                    }
+                }
+
                 return new DiscountAgreementResult
                 {
                     AgreementId = agreement.TradeAgreementId,
-                    DiscountPercent = agreement.DiscountPercent1 ?? 0,
-                    DiscountAmount = agreement.Amount ?? 0,
+                    DiscountPercent = totalPercent,
+                    DiscountAmount = amount,
                     FromQty = agreement.FromQty,
                     AccountScope = combo.AccCode.ToString(),
                     ItemScope = combo.ItmCode.ToString()
@@ -322,6 +482,54 @@ public class PricingEngine
         }
 
         return null;
+    }
+    private decimal NormalizeQuantity(decimal quantity, string fromUnit, string toUnit, List<string> steps)
+    {
+        if (string.Equals(fromUnit, toUnit, StringComparison.OrdinalIgnoreCase)) return quantity;
+        var factor = GetUnitFactor(fromUnit, toUnit);
+        if (factor == 0) return quantity;
+        var converted = quantity * factor;
+        steps.Add($"Converted {quantity} {fromUnit} -> {converted} {toUnit}");
+        return converted;
+    }
+
+    private decimal GetUnitFactor(string from, string to)
+    {
+        if (string.Equals(from, to, StringComparison.OrdinalIgnoreCase)) return 1m;
+        var conversions = _config.GetSection("UnitConversions").Get<UnitConversionEntry[]>() ?? Array.Empty<UnitConversionEntry>();
+        var entry = conversions.FirstOrDefault(c => string.Equals(c.from, from, StringComparison.OrdinalIgnoreCase) && string.Equals(c.to, to, StringComparison.OrdinalIgnoreCase));
+        return entry?.factor ?? 0m;
+    }
+
+    private decimal ConvertCurrency(decimal amount, string from, string to, List<string>? steps)
+    {
+        if (string.Equals(from, to, StringComparison.OrdinalIgnoreCase)) return amount;
+        var rates = _config.GetSection("ExchangeRates:Rates");
+        var fromRate = rates.GetValue<decimal?>(from.ToUpper()) ?? 1m;
+        var toRate = rates.GetValue<decimal?>(to.ToUpper()) ?? 1m;
+        var eurAmount = amount / fromRate;
+        var converted = eurAmount * toRate;
+        steps?.Add($"Currency {from}->{to}: {amount:N4} -> {converted:N4}");
+        return converted;
+    }
+
+    private static decimal RoundPrice(decimal value) => Math.Round(value, 4, MidpointRounding.AwayFromZero);
+    private static decimal RoundAmount(decimal value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
+
+    private decimal ApplyMarketRounding(decimal value, string currencyCode, List<string> steps)
+    {
+        var section = _config.GetSection($"MarketRounding:Currencies:{currencyCode.ToUpper()}");
+        var decimals = section.GetValue<int?>("decimals") ?? 2;
+        var psychological = section.GetValue<bool?>("psychological") ?? false;
+        var rounded = Math.Round(value, decimals, MidpointRounding.AwayFromZero);
+        if (psychological && decimals >= 2)
+        {
+            // Set last two decimals to .99 style
+            var floor = Math.Truncate(rounded * 100m) / 100m;
+            rounded = floor + 0.99m;
+        }
+        steps.Add($"Market rounding {currencyCode}: {value:N4} -> {rounded:N2}");
+        return rounded;
     }
 }
 
@@ -351,4 +559,95 @@ public class SalesOrderLineCalculation
     public decimal Quantity { get; set; }
     public decimal UnitPrice { get; set; }
     public string UnitId { get; set; } = "";
+}
+
+public class UnitConversionEntry
+{
+    public string from { get; set; } = "";
+    public string to { get; set; } = "";
+    public decimal factor { get; set; }
+}
+
+public partial class PricingEngine
+{
+    public async Task<List<NextBreakSuggestion>> GetNextQuantityBreaks(
+        string customerId,
+        string itemId,
+        decimal quantity,
+        string unitId,
+        string currencyCode,
+        DateTime orderDate,
+        int maxSuggestions = 3)
+    {
+        var item = await _context.Items.FirstOrDefaultAsync(i => i.ItemId == itemId) ?? throw new Exception("Item not found");
+        var customer = await _context.Customers.FirstOrDefaultAsync(c => c.CustomerId == customerId) ?? throw new Exception("Customer not found");
+
+        var itemUnit = item.SalesUnitId ?? unitId;
+        var normalizedQty = NormalizeQuantity(quantity, unitId, itemUnit, new List<string>());
+
+        var searchCombinations = new[]
+        {
+            new { AccCode = AccountCode.Table, AccRel = customerId, ItmCode = ItemCode.Table, ItmRel = itemId },
+            new { AccCode = AccountCode.Table, AccRel = customerId, ItmCode = ItemCode.Group, ItmRel = item.ItemGroupId },
+            new { AccCode = AccountCode.Table, AccRel = customerId, ItmCode = ItemCode.All, ItmRel = (string?)null },
+            new { AccCode = AccountCode.Group, AccRel = customer.CustomerGroupId, ItmCode = ItemCode.Table, ItmRel = itemId },
+            new { AccCode = AccountCode.Group, AccRel = customer.CustomerGroupId, ItmCode = ItemCode.Group, ItmRel = item.ItemGroupId },
+            new { AccCode = AccountCode.Group, AccRel = customer.CustomerGroupId, ItmCode = ItemCode.All, ItmRel = (string?)null },
+            new { AccCode = AccountCode.All, AccRel = (string?)null, ItmCode = ItemCode.Table, ItmRel = itemId },
+            new { AccCode = AccountCode.All, AccRel = (string?)null, ItmCode = ItemCode.Group, ItmRel = item.ItemGroupId },
+            new { AccCode = AccountCode.All, AccRel = (string?)null, ItmCode = ItemCode.All, ItmRel = (string?)null },
+        };
+
+        var candidates = new List<NextBreakSuggestion>();
+
+        foreach (var combo in searchCombinations.Where(c => c.AccRel != null || c.AccCode == AccountCode.All))
+        {
+            var q = _context.TradeAgreements
+                .Where(ta => ta.RelationType == RelationType.PriceSales)
+                .Where(ta => ta.AccountCode == combo.AccCode)
+                .Where(ta => ta.ItemCode == combo.ItmCode)
+                .Where(ta => ta.FromDate <= orderDate && (ta.ToDate == null || ta.ToDate >= orderDate))
+                .Where(ta => ta.CurrencyCode == currencyCode || ta.CurrencyCode == "EUR")
+                .Where(ta => normalizedQty < ta.FromQty)
+                .Where(ta => ta.Amount != null && ta.Amount > 0);
+
+            if (combo.AccCode != AccountCode.All)
+                q = q.Where(ta => ta.AccountRelation == combo.AccRel);
+            if (combo.ItmCode != ItemCode.All && combo.ItmRel != null)
+                q = q.Where(ta => ta.ItemRelation == combo.ItmRel);
+            if (!string.IsNullOrEmpty(itemUnit))
+                q = q.Where(ta => ta.UnitId == null || ta.UnitId == itemUnit);
+
+            var next = await q.OrderBy(ta => ta.FromQty).FirstOrDefaultAsync();
+            if (next != null)
+            {
+                var value = next.Amount!.Value;
+                if (!string.IsNullOrEmpty(next.UnitId) && next.UnitId != itemUnit)
+                {
+                    var f = GetUnitFactor(next.UnitId!, itemUnit);
+                    value = f == 0 ? value : value / f;
+                }
+                if (!string.Equals(next.CurrencyCode, currencyCode, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = ConvertCurrency(value, next.CurrencyCode, currencyCode, null);
+                }
+
+                candidates.Add(new NextBreakSuggestion
+                {
+                    FromQty = next.FromQty,
+                    PricePerUnit = RoundPrice(value),
+                    AgreementId = $"TA-{next.TradeAgreementId}"
+                });
+            }
+        }
+
+        var result = candidates
+            .GroupBy(c => c.FromQty)
+            .Select(g => g.OrderBy(c => c.PricePerUnit).First())
+            .OrderBy(c => c.FromQty)
+            .Take(maxSuggestions)
+            .ToList();
+
+        return result;
+    }
 }

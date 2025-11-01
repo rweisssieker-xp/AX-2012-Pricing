@@ -1,35 +1,64 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useParams } from 'react-router-dom'
 import { Button, Divider, Grid2 as Grid, IconButton, Paper, Stack, TextField, Typography } from '@mui/material'
 import AddIcon from '@mui/icons-material/Add'
 import DeleteIcon from '@mui/icons-material/Delete'
+import PictureAsPdfIcon from '@mui/icons-material/PictureAsPdf'
 import { calculateLinePrice } from '../../api/pricing'
-import { createOrder } from '../../api/orders'
+import PricingTracePanel from '../../components/PricingTracePanel'
+import RecommendationsPanel from '../../components/RecommendationsPanel'
+import { createOrder, getOrder, downloadOrderPdf } from '../../api/orders'
 import CustomerPicker from '../../components/CustomerPicker'
 import ItemPicker from '../../components/ItemPicker'
+import { Recommendation } from '../../api/recommendations'
+import { useQuery } from '@tanstack/react-query'
 
-type Line = { itemId: string; itemName: string; quantity: number; unitId: string; unitPrice: number }
+type Line = { itemId: string; itemName: string; quantity: number; unitId: string; unitPrice: number, trace?: any }
 
 export default function OrderEdit() {
+  const { id } = useParams<{ id: string }>()
+  const isNewOrder = !id
+  const orderId = id ? parseInt(id, 10) : null
+
   const [customerId, setCustomerId] = useState('')
   const [lines, setLines] = useState<Line[]>([])
   const [notes, setNotes] = useState('')
+
+  const { data: existingOrder, isLoading: isLoadingOrder } = useQuery({
+    queryKey: ['order', orderId],
+    queryFn: () => orderId ? getOrder(orderId) : null,
+    enabled: !!orderId,
+  })
+
+  useEffect(() => {
+    if (existingOrder) {
+      setCustomerId(existingOrder.customerId)
+      setNotes(existingOrder.notes || '')
+      const orderLines: Line[] = existingOrder.lines.map((l: any) => ({
+        itemId: l.itemId,
+        itemName: l.itemName,
+        quantity: l.quantity,
+        unitId: l.unitId,
+        unitPrice: l.unitPrice,
+      }))
+      setLines(orderLines.length > 0 ? orderLines : [{ itemId: '', itemName: '', quantity: 1, unitId: 'PCS', unitPrice: 0 }])
+    } else if (isNewOrder && lines.length === 0) {
+      // ensure at least one line for new orders
+      setLines([{ itemId: '', itemName: '', quantity: 1, unitId: 'PCS', unitPrice: 0 }])
+    }
+  }, [existingOrder, isNewOrder])
 
   const totals = useMemo(() => {
     const sub = lines.reduce((s, l) => s + l.quantity * l.unitPrice, 0)
     return { subTotal: sub, total: sub }
   }, [lines])
 
-  useEffect(() => {
-    // ensure at least one line
-    if (lines.length === 0) setLines([{ itemId: '', itemName: '', quantity: 1, unitId: 'PCS', unitPrice: 0 }])
-  }, [])
-
   async function recalc(index: number) {
     const l = lines[index]
     if (!customerId || !l.itemId || !l.quantity || !l.unitId) return
     const res = await calculateLinePrice({ customerId, itemId: l.itemId, quantity: l.quantity, unitId: l.unitId })
     const updated = [...lines]
-    updated[index] = { ...l, unitPrice: res.finalPrice }
+    updated[index] = { ...l, unitPrice: res.finalPrice, trace: res }
     setLines(updated)
   }
 
@@ -37,6 +66,20 @@ export default function OrderEdit() {
     const updated = [...lines]
     updated[index] = { ...updated[index], ...patch }
     setLines(updated)
+  }
+
+  async function handleRecommendationSelect(lineIndex: number, rec: Recommendation) {
+    // Replace current line with recommended item
+    const updated = [...lines]
+    updated[lineIndex] = { 
+      ...updated[lineIndex], 
+      itemId: rec.itemId, 
+      itemName: rec.itemName,
+      unitPrice: rec.unitPrice 
+    }
+    setLines(updated)
+    // Recalculate price for the new item
+    await recalc(lineIndex)
   }
 
   async function save() {
@@ -49,9 +92,34 @@ export default function OrderEdit() {
     window.location.href = `/orders/${created.salesOrderId}`
   }
 
+  async function handleDownloadPdf() {
+    if (!orderId) return
+    try {
+      await downloadOrderPdf(orderId)
+    } catch (error) {
+      console.error('Failed to download PDF:', error)
+      alert('PDF konnte nicht heruntergeladen werden')
+    }
+  }
+
+  if (isLoadingOrder) {
+    return <Typography>Lädt Auftrag...</Typography>
+  }
+
   return (
     <Stack spacing={2}>
-      <Typography variant="h5">Auftrag erfassen</Typography>
+      <Stack direction="row" spacing={2} alignItems="center" justifyContent="space-between">
+        <Typography variant="h5">{isNewOrder ? 'Auftrag erfassen' : `Auftrag ${existingOrder?.orderNumber || id}`}</Typography>
+        {!isNewOrder && orderId && (
+          <Button
+            variant="outlined"
+            startIcon={<PictureAsPdfIcon />}
+            onClick={handleDownloadPdf}
+          >
+            PDF herunterladen
+          </Button>
+        )}
+      </Stack>
       <Paper variant="outlined" sx={{ p: 2 }}>
         <Stack spacing={2}>
           <CustomerPicker value={customerId} onChange={v => setCustomerId(v)} />
@@ -72,6 +140,21 @@ export default function OrderEdit() {
           <Button variant="outlined" startIcon={<AddIcon />} onClick={() => setLines([...lines, { itemId: '', itemName: '', quantity: 1, unitId: 'PCS', unitPrice: 0 }])}>Position hinzufügen</Button>
         </Stack>
       </Paper>
+      {lines.map((l, i) => (
+        <Stack key={`line-details-${i}`} spacing={1}>
+          <PricingTracePanel trace={l.trace} />
+          {customerId && l.itemId && l.quantity > 0 && (
+            <RecommendationsPanel
+              customerId={customerId}
+              itemId={l.itemId}
+              quantity={l.quantity}
+              unitId={l.unitId}
+              currencyCode="EUR"
+              onSelect={(rec) => handleRecommendationSelect(i, rec)}
+            />
+          )}
+        </Stack>
+      ))}
       <Paper variant="outlined" sx={{ p: 2 }}>
         <Grid container spacing={2}>
           <Grid size={{ xs: 12, md: 6 }}>

@@ -126,6 +126,16 @@ Passen Sie die Verbindungsstrings in `Backend/appsettings.json` an:
 ## API Dokumentation
 
 Swagger UI: https://localhost:7001/swagger
+- **Client SDKs generieren**
+
+PowerShell (Windows):
+
+```powershell
+cd OrderManagement/tools
+./generate-clients.ps1
+```
+
+Ergebnis: C# Client unter `Backend/OrderManagement.Client/Generated/ApiClient.cs`.
 
 Zusätzliche Endpoints:
 - Health DB: `GET /api/health/db`

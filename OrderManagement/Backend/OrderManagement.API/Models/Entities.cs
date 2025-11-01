@@ -310,3 +310,36 @@ public class PriceCalculationRequest
     public decimal Quantity { get; set; }
     public string UnitId { get; set; } = "";
 }
+
+public class PricingSimulationRequest
+{
+    public SimulationInput A { get; set; } = new();
+    public SimulationInput B { get; set; } = new();
+    public string? CurrencyCode { get; set; }
+    public DateTime? Date { get; set; }
+}
+
+public class SimulationInput
+{
+    public string CustomerId { get; set; } = "";
+    public string ItemId { get; set; } = "";
+    public decimal Quantity { get; set; }
+    public string UnitId { get; set; } = "";
+}
+
+public class NextBreakRequest
+{
+    public string CustomerId { get; set; } = "";
+    public string ItemId { get; set; } = "";
+    public decimal Quantity { get; set; }
+    public string UnitId { get; set; } = "";
+    public string CurrencyCode { get; set; } = "EUR";
+    public int MaxSuggestions { get; set; } = 3;
+}
+
+public class NextBreakSuggestion
+{
+    public decimal FromQty { get; set; }
+    public decimal PricePerUnit { get; set; }
+    public string? AgreementId { get; set; }
+}

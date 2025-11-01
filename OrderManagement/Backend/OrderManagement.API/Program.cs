@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Serilog;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
 using System.Text;
@@ -6,6 +7,13 @@ using OrderManagement.API.Data;
 using OrderManagement.API.Services;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Serilog structured logging
+Log.Logger = new LoggerConfiguration()
+    .Enrich.FromLogContext()
+    .WriteTo.Console(formatProvider: System.Globalization.CultureInfo.InvariantCulture)
+    .CreateLogger();
+builder.Host.UseSerilog();
 
 // Add services to the container
 builder.Services.AddControllers();
@@ -30,6 +38,16 @@ builder.Services.AddDbContext<OrderManagementDbContext>(options =>
 // Register Pricing Engine
 builder.Services.AddScoped<PricingEngine>();
 builder.Services.AddScoped<PdfService>();
+builder.Services.AddScoped<PricingTraceService>();
+builder.Services.AddScoped<TraceV2Service>();
+builder.Services.AddScoped<AgreementAnalysisService>();
+builder.Services.AddScoped<CampaignService>();
+builder.Services.AddScoped<PriceListService>();
+builder.Services.AddScoped<TraceAuditService>();
+builder.Services.AddScoped<SandboxService>();
+builder.Services.AddScoped<RecommendationsService>();
+builder.Services.AddMemoryCache();
+builder.Services.AddSingleton<OrderManagement.API.Cache.ICache, OrderManagement.API.Cache.MemoryCacheService>();
 
 // CORS for React Frontend
 builder.Services.AddCors(options =>
@@ -81,6 +99,7 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseMiddleware<OrderManagement.API.Middleware.ErrorHandlingMiddleware>();
+app.UseMiddleware<OrderManagement.API.Middleware.CorrelationIdMiddleware>();
 app.UseHttpsRedirection();
 app.UseCors("AllowReactApp");
 

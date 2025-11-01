@@ -1,0 +1,23 @@
+{
+  "runtime": "Net80",
+  "documentGenerator": {
+    "aspNetCoreToOpenApi": {
+      "project": "OrderManagement.API.csproj",
+      "noBuild": true,
+      "output": "openapi.json",
+      "documentName": "v1",
+      "aspNetCoreEnvironment": "Development"
+    }
+  },
+  "codeGenerators": {
+    "openApiToCSharpClient": {
+      "clientBaseClass": null,
+      "configurationClass": null,
+      "generateClientClasses": true,
+      "generateClientInterfaces": true,
+      "namespace": "OrderManagement.Client",
+      "output": "../OrderManagement.Client/Generated/ApiClient.cs"
+    }
+  }
+}
+
