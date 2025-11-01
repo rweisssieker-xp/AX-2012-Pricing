@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router-dom'
-import { Button, Divider, Grid2 as Grid, IconButton, Paper, Stack, TextField, Typography } from '@mui/material'
+import { Button, CircularProgress, Divider, Grid2 as Grid, IconButton, Paper, Stack, TextField, Typography } from '@mui/material'
 import AddIcon from '@mui/icons-material/Add'
 import DeleteIcon from '@mui/icons-material/Delete'
 import PictureAsPdfIcon from '@mui/icons-material/PictureAsPdf'
@@ -12,6 +12,7 @@ import CustomerPicker from '../../components/CustomerPicker'
 import ItemPicker from '../../components/ItemPicker'
 import { Recommendation } from '../../api/recommendations'
 import { useQuery } from '@tanstack/react-query'
+import { useToast } from '../../components/ToastProvider'
 
 type Line = { itemId: string; itemName: string; quantity: number; unitId: string; unitPrice: number, trace?: any }
 
@@ -19,6 +20,7 @@ export default function OrderEdit() {
   const { id } = useParams<{ id: string }>()
   const isNewOrder = !id
   const orderId = id ? parseInt(id, 10) : null
+  const { showSuccess, showError } = useToast()
 
   const [customerId, setCustomerId] = useState('')
   const [lines, setLines] = useState<Line[]>([])
@@ -83,27 +85,38 @@ export default function OrderEdit() {
   }
 
   async function save() {
-    const payload = {
-      customerId,
-      notes,
-      lines: lines.filter(l => l.itemId).map(l => ({ itemId: l.itemId, quantity: l.quantity, unitId: l.unitId })),
+    try {
+      const payload = {
+        customerId,
+        notes,
+        lines: lines.filter(l => l.itemId).map(l => ({ itemId: l.itemId, quantity: l.quantity, unitId: l.unitId })),
+      }
+      const created = await createOrder(payload)
+      showSuccess('Auftrag erfolgreich erstellt')
+      window.location.href = `/orders/${created.salesOrderId}`
+    } catch (error: any) {
+      showError(error?.response?.data?.message || 'Fehler beim Speichern des Auftrags')
     }
-    const created = await createOrder(payload)
-    window.location.href = `/orders/${created.salesOrderId}`
   }
 
   async function handleDownloadPdf() {
     if (!orderId) return
     try {
       await downloadOrderPdf(orderId)
-    } catch (error) {
+      showSuccess('PDF wird heruntergeladen')
+    } catch (error: any) {
       console.error('Failed to download PDF:', error)
-      alert('PDF konnte nicht heruntergeladen werden')
+      showError('PDF konnte nicht heruntergeladen werden')
     }
   }
 
   if (isLoadingOrder) {
-    return <Typography>Lädt Auftrag...</Typography>
+    return (
+      <Stack spacing={2} alignItems="center" sx={{ py: 4 }}>
+        <CircularProgress />
+        <Typography variant="body2" color="text.secondary">Lädt Auftrag...</Typography>
+      </Stack>
+    )
   }
 
   return (

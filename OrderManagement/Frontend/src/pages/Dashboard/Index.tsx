@@ -1,12 +1,12 @@
 import { useQuery } from '@tanstack/react-query'
-import { Button, Card, CardContent, Grid2 as Grid, Stack, Typography } from '@mui/material'
+import { Button, Card, CardContent, CircularProgress, Grid2 as Grid, Skeleton, Stack, Typography } from '@mui/material'
 import AddIcon from '@mui/icons-material/Add'
 import ShoppingCartIcon from '@mui/icons-material/ShoppingCart'
 import AttachMoneyIcon from '@mui/icons-material/AttachMoney'
 import PendingActionsIcon from '@mui/icons-material/PendingActions'
 import CheckCircleIcon from '@mui/icons-material/CheckCircle'
 import { Link } from 'react-router-dom'
-import { api } from '../api/client'
+import { api } from '../../api/client'
 
 interface DashboardStats {
   totalOrders: number
@@ -39,7 +39,37 @@ export default function Dashboard() {
   })
 
   if (isLoading) {
-    return <Typography>Lädt Dashboard...</Typography>
+    return (
+      <Stack spacing={3}>
+        <Stack direction="row" spacing={2} alignItems="center" justifyContent="space-between">
+          <Typography variant="h5">Dashboard</Typography>
+          <Button variant="contained" startIcon={<AddIcon />} component={Link} to="/orders/new">
+            Neuer Auftrag
+          </Button>
+        </Stack>
+        <Grid container spacing={2}>
+          {[1, 2, 3, 4].map((i) => (
+            <Grid key={i} size={{ xs: 12, sm: 6, md: 3 }}>
+              <Card>
+                <CardContent>
+                  <Stack direction="row" spacing={2} alignItems="center">
+                    <Skeleton variant="circular" width={40} height={40} />
+                    <Stack spacing={1}>
+                      <Skeleton variant="text" width={60} height={40} />
+                      <Skeleton variant="text" width={100} />
+                    </Stack>
+                  </Stack>
+                </CardContent>
+              </Card>
+            </Grid>
+          ))}
+        </Grid>
+        <Stack spacing={2} alignItems="center" sx={{ py: 4 }}>
+          <CircularProgress />
+          <Typography variant="body2" color="text.secondary">Lädt Dashboard-Daten...</Typography>
+        </Stack>
+      </Stack>
+    )
   }
 
   if (!data) {
